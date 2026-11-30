@@ -1,0 +1,37 @@
+services:
+  auth-valkey:
+    image: valkey/valkey:9.1.3-alpine
+    command: [valkey-server, --appendonly, "yes", --appendfsync, always, --requirepass, synthetic-only]
+    volumes:
+      - auth-data:/data
+    healthcheck:
+      test: [CMD, valkey-cli, -a, synthetic-only, ping]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+  auth:
+    image: ${E2E_AUTH_IMAGE:?set E2E_AUTH_IMAGE}
+    environment:
+      HTTP_HOST: 0.0.0.0
+      HTTP_PORT: "8998"
+      ENABLE_TRACING: "false"
+      ROR_API_ENDPOINT: http://api:8080
+      ROR_API_KEY: e2e-snapshot-synthetic-only
+      ROR_AUTH_V2_ELECTION_MODE: standalone
+      KV_HOST: auth-valkey
+      KV_PORT: "6379"
+      KV_PASSWORD: synthetic-only
+    depends_on:
+      auth-valkey: {condition: service_healthy}
+  transfer:
+    image: ${E2E_TRANSFER_IMAGE:?set E2E_TRANSFER_IMAGE}
+    command: [-test.run, "^TestACLTransferE2E$", -test.v, -test.timeout, 120s]
+    environment:
+      ROR_AUTH_TRANSFER_E2E: "true"
+      VAULT_URL: http://vault:8200
+      VAULT_TOKEN: synthetic-only
+    volumes:
+      - ${E2E_ARTIFACTS:?set E2E_ARTIFACTS}:/artifacts
+    profiles: [runner]
+volumes:
+  auth-data:

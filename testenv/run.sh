@@ -26,8 +26,12 @@ if [[ -n "$archive$candidate" && ! "${E2E_CANDIDATE_PLATFORM:-}" =~ ^linux/(amd6
   printf 'Prebuilt candidates require E2E_CANDIDATE_PLATFORM=linux/amd64 or linux/arm64\n' >&2
   exit 2
 fi
-if [[ "$mode" != run && "$mode" != compare && "$mode" != repeat ]]; then
-  printf 'Usage: bash testenv/run.sh run | repeat | compare BASELINE_IMAGE\n' >&2
+if [[ "$mode" != run && "$mode" != compare && "$mode" != repeat && "$mode" != acl-transfer ]]; then
+  printf 'Usage: bash testenv/run.sh run | repeat | compare BASELINE_IMAGE | acl-transfer\n' >&2
+  exit 2
+fi
+if [[ "$mode" == acl-transfer && -n "$archive$candidate${E2E_SNAPSHOT:-}" ]]; then
+  printf 'ACL transfer requires current local sources and fresh synthetic data\n' >&2
   exit 2
 fi
 if [[ "$mode" == compare && -z "$baseline" ]]; then
@@ -46,8 +50,13 @@ export E2E_ARTIFACTS="$root/artifacts/$run_id"
 mkdir -p "$E2E_ARTIFACTS/bin"
 export E2E_RUNNER_IMAGE="ror-e2e-runner:$run_id"
 export E2E_API_IMAGE="ror-e2e-api:$run_id"
+export E2E_AUTH_IMAGE="ror-e2e-auth:$run_id"
+export E2E_TRANSFER_IMAGE="ror-e2e-transfer:$run_id"
 owned_candidate=""
 compose_files=(-f "$root/testenv/compose.yaml")
+if [[ "$mode" == acl-transfer ]]; then
+  compose_files+=(-f "$root/testenv/compose.ror-auth-v2.yaml")
+fi
 if [[ -n "${E2E_SNAPSHOT:-}" ]]; then
   compose_files+=(-f "$root/testenv/snapshot.yaml")
 fi
@@ -67,6 +76,9 @@ cleanup() {
   compose down --volumes --remove-orphans >/dev/null 2>&1 || true
   if [[ -n "$owned_candidate" ]]; then docker image rm "$owned_candidate" >/dev/null 2>&1 || true; fi
   docker image rm "$E2E_RUNNER_IMAGE" >/dev/null 2>&1 || true
+  if [[ "$mode" == acl-transfer ]]; then
+    docker image rm "$E2E_AUTH_IMAGE" "$E2E_TRANSFER_IMAGE" >/dev/null 2>&1 || true
+  fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -111,6 +123,15 @@ git -C "$root" status --porcelain --untracked-files=normal > "$E2E_ARTIFACTS/har
 CGO_ENABLED=0 GOOS=linux GOARCH="$architecture" GOWORK=off go -C "$root" build -mod=readonly -o "$E2E_ARTIFACTS/bin/runner" ./cmd/e2e
 docker build -q -f "$root/testenv/Dockerfile" --build-arg BINARY=runner -t "$E2E_RUNNER_IMAGE" "$E2E_ARTIFACTS/bin"
 export E2E_API_IMAGE="$candidate"
+if [[ "$mode" == acl-transfer ]]; then
+  CGO_ENABLED=0 GOOS=linux GOARCH="$architecture" go -C "$workspace/ror-auth/v2" build -o "$E2E_ARTIFACTS/bin/auth" ./cmd/ror-auth
+  CGO_ENABLED=0 GOOS=linux GOARCH="$architecture" go -C "$workspace/ror-auth/v2" test -c -o "$E2E_ARTIFACTS/bin/transfer" ./internal/aclsync
+  go version -m "$E2E_ARTIFACTS/bin/auth" > "$E2E_ARTIFACTS/auth-build.txt"
+  shasum -a 256 "$root/testenv/acl-transfer-seed.js" "$root/testenv/compose.ror-auth-v2.yaml" \
+    > "$E2E_ARTIFACTS/acl-transfer-fixtures.sha256"
+  docker build -q -f "$root/testenv/Dockerfile" --build-arg BINARY=auth -t "$E2E_AUTH_IMAGE" "$E2E_ARTIFACTS/bin"
+  docker build -q -f "$root/testenv/Dockerfile" --build-arg BINARY=transfer -t "$E2E_TRANSFER_IMAGE" "$E2E_ARTIFACTS/bin"
+fi
 shasum -a 256 "$root/testenv/seed.js" "$root/testenv/oidc.json" "$root/testenv/scenarios/acl.json" > "$E2E_ARTIFACTS/fixtures.sha256"
 if [[ -n "${E2E_SNAPSHOT:-}" ]]; then
   shasum -a 256 "$E2E_SNAPSHOT" > "$E2E_ARTIFACTS/snapshot.sha256"
@@ -130,6 +151,52 @@ run_stack() {
     -ready http://api:9999/health/ready -oidc http://oidc:8080 \
     -label "$label" -out "/artifacts/$label.json"
   "$host_runner" verify-report -suite "$root/testenv/scenarios/acl.json" -report "$E2E_ARTIFACTS/$label.json" -out "$E2E_ARTIFACTS/$label-verified.json"
+  if [[ "$mode" == acl-transfer ]]; then
+    transfer() {
+      printf 'ACL transfer phase: %s\n' "$1" | tee -a "$E2E_ARTIFACTS/acl-transfer.log"
+      compose run --rm --no-deps --user "$(id -u):$(id -g)" \
+        -e "ROR_AUTH_TRANSFER_PHASE=$1" transfer \
+        | tee -a "$E2E_ARTIFACTS/acl-transfer.log"
+    }
+    # Seed only after the baseline suite so its expected ACL list is unchanged.
+    compose exec -T mongodb mongosh 'mongodb://test:synthetic-only@localhost:27017/admin' --quiet < "$root/testenv/acl-transfer-seed.js"
+    # Direct fixture writes do not signal the API's authorization cache.
+    compose restart api
+    compose up -d --wait auth-valkey
+    compose up -d auth
+    transfer online
+    compose exec -T mongodb mongosh 'mongodb://test:synthetic-only@localhost:27017/admin' --quiet --eval '
+      db.getSiblingDB("nhn-ror").acl.insertOne({
+        _id:"transfer-change", version:3, group:"transfer-change@e2e.invalid",
+        scope:"ror", subject:"acl", access:["ror:read"], created:new Date()
+      });
+    '
+    transfer changed
+    compose stop auth
+    compose stop api
+    transfer rotate
+    compose up -d --no-deps api
+    compose up -d --no-deps auth
+    transfer rotated
+    compose stop api
+    transfer warm
+    compose stop auth
+    # Recreate both consumer and Valkey containers, retaining only durable data.
+    compose rm -f auth
+    compose up -d --force-recreate --wait auth-valkey
+    compose up -d --no-deps auth
+    transfer offline
+    compose stop auth
+    transfer corrupt
+    compose up -d --no-deps --force-recreate auth
+    transfer unready
+    compose stop auth
+    transfer empty
+    compose up -d --no-deps --force-recreate auth
+    transfer unready
+    printf 'Real API ACL transfer, rotation, offline restart and invalid-state checks passed\n' \
+      | tee "$E2E_ARTIFACTS/acl-transfer.txt"
+  fi
   compose down --volumes --remove-orphans
 }
 run_stack "$candidate" candidate

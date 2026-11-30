@@ -47,6 +47,67 @@ code. A dependency failure is not a skipped test. Reports contain response
 digests and assertion paths, not response bodies or tokens. Treat all local
 artifacts as private regardless.
 
+## Real API to ror-auth v2 ACL transfer
+
+With the sibling `ror-auth` checkout included in the existing parent Go
+workspace, run:
+
+```sh
+bash testenv/run.sh acl-transfer
+```
+
+This builds the current API, shared packages, v2 application and an opt-in
+consumer test binary. It reuses the synthetic stack and first runs the existing
+57-step API suite, then adds a dedicated snapshot-reader identity. No release
+or production environment files are used. Prebuilt candidate and database
+snapshot inputs are rejected for this mode.
+
+The Compose override adds a separate authenticated, AOF-persisted Valkey and
+the actual v2 application. Tests assert:
+
+- The application transfers an API-signed snapshot into durable storage and
+  becomes ready; the test consumer independently verifies the same record.
+- A direct authoritative MongoDB policy change reaches the running application
+  through its normal 60-second refresh, with a higher revision and expected row.
+- Conditional HTTP reads return `304` without replacing accepted memory.
+- Altering a real producer signature is rejected without changing accepted
+  memory or durable state.
+- Rotating the synthetic Vault key while retaining the previous verification
+  key, then restarting the API/application, transfers a verifiable new-key
+  snapshot without changing policy.
+- Recreating the application and Valkey containers with the API stopped
+  restores the exact revision/digest/key from AOF and becomes ready.
+- The running application remains ready during an API outage.
+- Corrupt or empty durable state with the API stopped leaves the application
+  live but unready (`500`, as defined by the shared health handler).
+
+Phase output is saved in `artifacts/<run-id>/acl-transfer.log`; a success
+marker is written only after every phase passes. The state expectation file
+contains revision/digest/key ID, not policy contents or secrets. Existing API
+JSON/JUnit reports are retained as usual. Containers, test images and volumes
+are removed by the harness. Run twice for independent fresh-state evidence.
+
+This proves only the API-to-site-local transfer path. Gossip, peer
+authentication, cross-site transfer and partition recovery are not
+implemented or tested here.
+
+## Kubernetes Lease failover
+
+Run `bash testenv/lease-test.sh` with Docker, kind, kubectl, Helm, jq and Go
+installed. Set `KIND` to the kind executable if it is not on `PATH`. The script
+builds the workspace sources and creates a uniquely named disposable kind
+cluster with its own kubeconfig; it does not use the current Kubernetes
+context. It removes the cluster and test images on exit.
+
+The test uses the chart's deployment, Lease, service account and RBAC, two
+ror-auth replicas, an isolated Valkey and a synthetic signed snapshot producer.
+It verifies single-leader polling, cancellation of an in-flight request on
+leader termination, takeover and follower convergence, loss and restoration
+of each replica's Kubernetes API connectivity, and resumed leader-only polling.
+Results and the measured takeover time are in `artifacts/<run-id>/results.txt`.
+The cluster test uses a synthetic producer; the separate `acl-transfer` mode
+tests the real ror-api. Neither test covers cross-site traffic.
+
 ## Compare with a release
 
 ```sh
