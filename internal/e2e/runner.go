@@ -209,10 +209,16 @@ func Run(ctx context.Context, suite Suite, target, label string, variables map[s
 		data, readErr := io.ReadAll(io.LimitReader(response.Body, 8*1024*1024+1))
 		response.Body.Close()
 		result.Status = response.StatusCode
-		if readErr != nil || len(data) > 8*1024*1024 {
-			result.Failures = append(result.Failures, "response unreadable or exceeds 8 MiB")
+		if readErr != nil {
+			result.Failures = append(result.Failures, fmt.Sprintf("response read failed: %v", readErr))
+		}
+		if len(data) > 8*1024*1024 {
+			result.Failures = append(result.Failures, "response exceeds 8 MiB")
 		}
 		if result.Status != step.Status {
+			if result.Status > 399 {
+				result.Failures = append(result.Failures, fmt.Sprintf("response: %s", string(data)))
+			}
 			result.Failures = append(result.Failures, fmt.Sprintf("status: expected %d, got %d", step.Status, result.Status))
 		}
 		var value any = string(data)
